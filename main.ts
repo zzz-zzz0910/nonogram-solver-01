@@ -1,155 +1,242 @@
-// Nonogram solver — Douglas-Rachford divide-and-concur.
-//
-// One real-valued grid x is relaxed between the two halves of the puzzle:
-// project x onto the column clues, reflect, project onto the row clues,
-// then step x toward the difference of the two projections with a
-// decaying step size beta. When the two projections agree on every cell,
-// the rounded grid satisfies every clue and is verified independently.
-// Attempts are driven by a fixed iteration budget only (no clock, no
-// Math.random): a small seeded LCG supplies every random draw, so two
-// runs produce byte-identical output.
-//
-// Schedule (per puzzle, in instance order):
-//   small (side <= 30):  cap 500,  seeds 1..2
-//   mid   (side <= 50):  cap 3000, seeds 1..3
-//   large (side <= 70):  cap 3000, seeds 1..3
-// Cold attempts run round-robin by seed — every puzzle gets seed 1 before
-// any puzzle gets seed 2 — so one hopeless puzzle cannot starve the rest
-// of the set of their lottery shots. Warm restarts (large only, after all
-// cold rounds) retry from the best grid seen so far plus +-0.1 noise,
-// cap 3000; round 1 needs best agreement >= 98%, round 2 >= 99%.
-// Global budget 28000 iterations; an attempt is never started unless the
-// full cap fits in the remaining budget (a truncated attempt almost never
-// solves). beta follows a sqrt decay 0.5 -> 0.05 over each attempt. When the best
-// agreement stalls for more than 150 iterations, disagreeing cells are
-// re-randomised with probability 0.5 plus 2% of all cells (seeded kick).
-//
-// Node 22+, stdlib only. Reads MAKEFUN_INPUT_DIR (default /input), writes
-// MAKEFUN_OUTPUT_DIR (default /output), one solution.txt per instance.
-
-import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+// cand10 — parameterised Douglas–Rachford divide-and-concur nonogram solver.
+// Written fresh in this session from design prose only (cand6 NOTE/CANDIDATE
+// docs + GPT handoff + kit rules). No prior solver implementation was read.
+// Node 22, stdlib only: node:fs, node:path. Deterministic: seeded LCG only,
+// no clock, no Math.random. Winning parameters are hard-coded literals
+// (final submission version — no NG_* env-var configuration).
+import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 
-// ---------------------------------------------------------------------------
-// Deterministic RNG: 32-bit LCG, uniform draws in [0, 1).
-// ---------------------------------------------------------------------------
-function makeRng(seed) {
+// ---------------------------------------------------------------- knobs
+// Final submission version: the winning parameter set, hard-coded as
+// literals. No environment-variable reads for configuration (the NG_*
+// env knobs are gone); betaStart 0.4 is the measured winning value
+// (was 0.5 in the parameterised version).
+const NG = {
+  betaStart: 0.4,
+  betaEnd: 0.05,
+  kickStall: 150,
+  kickP: 0.5,
+  kickFrac: 0.02,
+  smallCap: 500,
+  smallSeeds: 2,
+  largeCap: 3000,
+  warmGate1: 0.98,
+  warmGate2: 0.99,
+  warmCap: 3000,
+  warmNoise: 0.1,
+  budget: 28000,
+  warm3: 1,
+  warm3Gate: 0.995,
+  warm3Cap: 6000,
+  probe: 0,
+  probeCap: 1500,
+  probeAgree: 0.95,
+  coldSeeds: 3,
+  warmTrunc: 0,
+  warmMin: 500,
+  skipHopeless: 0,
+  skipAgree: 0.95,
+};
+const DEBUG = false;
+
+// ---------------------------------------------------------------- LCG
+export function makeRng(seed: number): () => number {
   let s = seed >>> 0;
-  return function () {
+  if (s === 0) s = 0x12345678;
+  return () => {
     s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
     return s / 4294967296;
   };
 }
-
-// ---------------------------------------------------------------------------
-// Puzzle parsing. puzzle.txt: "W H", then H row clue lines, then W column
-// clue lines; an empty clue is written as "0".
-// ---------------------------------------------------------------------------
-function parsePuzzle(text) {
-  const lines = text.split('\n');
-  const dims = lines[0].trim().split(/\s+/).map(Number);
-  const W = dims[0];
-  const H = dims[1];
-  const clue = (line) => {
-    const parts = line.trim().split(/\s+/).filter((t) => t.length > 0);
-    if (parts.length === 1 && parts[0] === '0') return [];
-    return parts.map(Number);
-  };
-  const rows = [];
-  const cols = [];
-  for (let i = 0; i < H; i++) rows.push(clue(lines[1 + i] || '0'));
-  for (let j = 0; j < W; j++) cols.push(clue(lines[1 + H + j] || '0'));
-  return { W, H, rows, cols };
+function seedFor(idx: number, seedNo: number): number {
+  let s = (Math.imul(idx + 1, 0x9e3779b1) ^ Math.imul(seedNo + 1, 0x85ebca6b) ^ 0x12345678) >>> 0;
+  return s === 0 ? 1 : s;
 }
 
-// ---------------------------------------------------------------------------
-// Line projection: nearest binary pattern satisfying `blocks`, minimising
-// sum (v[i] - p[i])^2. Since sum v[i]^2 is constant for the line, this is
-// the same as minimising sum over filled cells of w[i] = 1 - 2*v[i].
-//
-// Dynamic program over blocks with pruned feasible ranges: block j may
-// only end inside [lo[j], hi[j]], where lo/hi come from the block lengths
-// and the line length. dp[j][i] is the best cost of placing the first j
-// blocks inside the first i cells; ch records whether block j ends at i.
-// The line's values are read from `src` at base + i*stride and the binary
-// result is written to `out` at outBase + i*outStride, so callers pass
-// their grids directly with no temporary copies.
-// `scr` carries reusable scratch arrays so no allocation happens per line.
-// ---------------------------------------------------------------------------
-function projectLine(src, base, stride, n, blocks, out, outBase, outStride, scr) {
-  const m = blocks.length;
-  const W = n + 1;
-  const P = scr.P;
-  const dp = scr.dp;
-  const ch = scr.ch;
-  P[0] = 0;
-  for (let i = 0; i < n; i++) P[i + 1] = P[i] + (1 - 2 * src[base + i * stride]);
-  for (let k = 0; k < n; k++) out[outBase + k * outStride] = 0;
-  if (m === 0) return;
-  // Prefix sums of block lengths, for the feasible end ranges.
-  let sum = 0;
-  const sums = scr.sums;
-  sums[0] = 0;
-  for (let j = 0; j < m; j++) {
-    sum += blocks[j];
-    sums[j + 1] = sum;
+// ---------------------------------------------------------------- puzzle
+export interface Puzzle {
+  id: string;
+  idx: number;
+  W: number;
+  H: number;
+  rows: number[][];
+  cols: number[][];
+}
+export function parsePuzzle(id: string, idx: number, text: string): Puzzle {
+  const lines = text.split('\n').map((l) => l.trim()).filter((l) => l.length > 0);
+  const [W, H] = lines[0].split(/\s+/).map(Number);
+  const rows: number[][] = [];
+  const cols: number[][] = [];
+  for (let r = 0; r < H; r++) rows.push(parseClue(lines[1 + r]));
+  for (let c = 0; c < W; c++) cols.push(parseClue(lines[1 + H + c]));
+  return { id, idx, W, H, rows, cols };
+}
+function parseClue(line: string | undefined): number[] {
+  if (line === undefined) return [];
+  const nums = line.split(/\s+/).map(Number).filter((n) => Number.isFinite(n));
+  if (nums.length === 1 && nums[0] === 0) return [];
+  return nums;
+}
+
+// ---------------------------------------------------------------- DP line projection
+// projectLine(v, vOff, n, runs, out, oOff, tmp): binary placement of `runs`
+// on v[vOff..vOff+n) minimising sum over filled cells of (1 - 2*v[i]). DP
+// over (runs placed, cells used); placing run k ending at cell i is an O(1)
+// step via prefix sums of (1-2v), so the whole projection is O(m*n).
+// Offsets (no subarray views) keep the hot loop allocation-free.
+export interface LineTmp {
+  pref: Float64Array;
+  dpP: Float64Array;
+  dpC: Float64Array;
+  choice: Uint8Array;
+  stride: number;
+}
+export function makeLineTmp(maxN: number, maxM: number): LineTmp {
+  const stride = maxN + 1;
+  return {
+    pref: new Float64Array(maxN + 1),
+    dpP: new Float64Array(maxN + 1),
+    dpC: new Float64Array(maxN + 1),
+    choice: new Uint8Array((maxM + 1) * stride),
+    stride,
+  };
+}
+export function projectLine(
+  v: ArrayLike<number>,
+  vOff: number,
+  n: number,
+  runs: number[],
+  out: Uint8Array,
+  oOff: number,
+  tmp: LineTmp,
+): void {
+  const m = runs.length;
+  if (m === 0) {
+    out.fill(0, oOff, oOff + n);
+    return;
   }
-  const total = sums[m];
-  // Row 0 (no blocks placed): cost 0 everywhere.
-  for (let i = 0; i <= n; i++) dp[i] = 0;
-  for (let j = 1; j <= m; j++) {
-    const row = j * W;
-    const prevRow = (j - 1) * W;
-    const b = blocks[j - 1];
-    // Earliest exclusive end of block j, latest exclusive end of block j.
-    const lo = sums[j] + (j - 1);
-    const hi = n - (total - sums[j] + (m - j));
-    // prevBest holds dp[j][i-1] from the previous step (Infinity before
-    // the first feasible i); the empty transition just carries it.
-    let prevBest = Infinity;
-    for (let i = lo; i <= hi; i++) {
-      let best = prevBest;
-      // Block j ends at i: it starts at prev, cell prev-1 (if any) is the
-      // mandatory empty gap, and the block costs P[i] - P[prev].
-      const prev = i - b;
-      const baseCost = dp[prevRow + (prev > 0 ? prev - 1 : 0)];
-      const cand = baseCost + (P[i] - P[prev]);
-      let c = 0;
-      if (cand < best) {
-        best = cand;
-        c = 1;
+  const { pref, choice, stride } = tmp;
+  // Two DP rows, alternated by parity of k (no swapping). Row 0 (dpA) is the
+  // all-zero "0 runs placed" row. For k runs, minLen(k) = sum(runs[0..k)) +
+  // (k-1); cells before it cannot hold k runs, so the i-loop starts there
+  // and the feasibility checks of the naive form are provably always true:
+  // k==1 reads prev[s] (=0), k>1 reads prev[s-1] with s-1 >= minLen(k-1).
+  const dpA = tmp.dpP;
+  const dpB = tmp.dpC;
+  pref[0] = 0;
+  for (let i = 0; i < n; i++) pref[i + 1] = pref[i] + (1 - 2 * v[vOff + i]);
+  for (let i = 0; i <= n; i++) dpA[i] = 0;
+  const INF = Infinity;
+  let sumLen = 0;
+  for (let k = 1; k <= m; k++) {
+    const len = runs[k - 1];
+    sumLen += len;
+    const minLen = sumLen + k - 1;
+    const prev = k & 1 ? dpA : dpB;
+    const cur = k & 1 ? dpB : dpA;
+    const chBase = k * stride;
+    cur.fill(INF, 0, minLen);
+    if (k === 1) {
+      for (let i = minLen; i <= n; i++) {
+        let best = cur[i - 1]; // cell i-1 empty
+        let ch = 0;
+        const s = i - len;
+        const cand = prev[s] + (pref[i] - pref[s]);
+        if (cand < best) {
+          best = cand;
+          ch = 1;
+        }
+        cur[i] = best;
+        choice[chBase + i] = ch;
       }
-      dp[row + i] = best;
-      ch[row + i] = c;
-      prevBest = best;
+    } else {
+      for (let i = minLen; i <= n; i++) {
+        let best = cur[i - 1]; // cell i-1 empty
+        let ch = 0;
+        const s = i - len;
+        const cand = prev[s - 1] + (pref[i] - pref[s]); // one forced gap
+        if (cand < best) {
+          best = cand;
+          ch = 1;
+        }
+        cur[i] = best;
+        choice[chBase + i] = ch;
+      }
     }
   }
-  // Backtrack from the end of the line: for each block, walk down over
-  // empty cells until the recorded block end, place the block, then
-  // continue before its mandatory gap cell.
+  out.fill(0, oOff, oOff + n);
   let i = n;
-  for (let j = m; j >= 1; j--) {
-    const row = j * W;
-    const b = blocks[j - 1];
-    const lo = sums[j] + (j - 1);
-    const hi = n - (total - sums[j] + (m - j));
-    if (i > hi) i = hi;
-    while (i >= lo && ch[row + i] !== 1) i--;
-    const prev = i - b;
-    for (let k = prev; k < i; k++) out[outBase + k * outStride] = 1;
-    i = prev > 0 ? prev - 1 : 0;
+  let k = m;
+  while (k >= 1 && i >= 0) {
+    if (choice[k * stride + i]) {
+      const len = runs[k - 1];
+      const s = i - len;
+      for (let t = s; t < i; t++) out[oOff + t] = 1;
+      i = k === 1 ? s : s - 1;
+      k--;
+    } else {
+      i--;
+    }
   }
 }
 
-// ---------------------------------------------------------------------------
-// Independent verification: does binary grid `g` satisfy every row and
-// column clue exactly?
-// ---------------------------------------------------------------------------
-function runsOf(line, n) {
-  const runs = [];
+// Project all columns of row-major x (R rows x C cols) into y (0/1 floats).
+// Column c is read strided (x[r*C+c]); a reusable gather buffer holds it.
+export function projectColumns(
+  x: Float64Array,
+  R: number,
+  C: number,
+  colClues: number[][],
+  y: Float64Array,
+  tmp: LineTmp,
+  gather: Float64Array,
+  lineOut: Uint8Array,
+): void {
+  for (let c = 0; c < C; c++) {
+    for (let r = 0; r < R; r++) gather[r] = x[r * C + c];
+    projectLine(gather, 0, R, colClues[c], lineOut, 0, tmp);
+    for (let r = 0; r < R; r++) y[r * C + c] = lineOut[r];
+  }
+}
+// Project all rows of (2y - x) into z (0/1 floats). The reflected row values
+// are formed in a reusable buffer, one row at a time.
+export function projectRows(
+  x: Float64Array,
+  y: Float64Array,
+  R: number,
+  C: number,
+  rowClues: number[][],
+  z: Float64Array,
+  tmp: LineTmp,
+  rowBuf: Float64Array,
+  lineOut: Uint8Array,
+): void {
+  for (let r = 0; r < R; r++) {
+    const base = r * C;
+    for (let c = 0; c < C; c++) rowBuf[c] = 2 * y[base + c] - x[base + c];
+    projectLine(rowBuf, 0, C, rowClues[r], lineOut, 0, tmp);
+    for (let c = 0; c < C; c++) z[base + c] = lineOut[c];
+  }
+}
+
+// ---------------------------------------------------------------- verify
+export function lineRunsMatch(grid: Uint8Array, R: number, C: number, puz: Puzzle): boolean {
+  // rows
+  for (let r = 0; r < R; r++) {
+    if (!runsEqual(scanLine(grid, r * C, 1, C), puz.rows[r])) return false;
+  }
+  for (let c = 0; c < C; c++) {
+    if (!runsEqual(scanLine(grid, c, C, R), puz.cols[c])) return false;
+  }
+  return true;
+}
+function scanLine(grid: Uint8Array, start: number, step: number, n: number): number[] {
+  const runs: number[] = [];
   let cur = 0;
   for (let i = 0; i < n; i++) {
-    if (line[i] === 1) cur++;
+    if (grid[start + i * step]) cur++;
     else if (cur > 0) {
       runs.push(cur);
       cur = 0;
@@ -158,192 +245,357 @@ function runsOf(line, n) {
   if (cur > 0) runs.push(cur);
   return runs;
 }
-
-function verifyGrid(g, W, H, rows, cols) {
-  for (let i = 0; i < H; i++) {
-    const runs = runsOf(g.subarray(i * W, i * W + W), W);
-    const clue = rows[i];
-    if (runs.length !== clue.length) return false;
-    for (let k = 0; k < runs.length; k++) if (runs[k] !== clue[k]) return false;
-  }
-  for (let j = 0; j < W; j++) {
-    const col = new Uint8Array(H);
-    for (let i = 0; i < H; i++) col[i] = g[i * W + j];
-    const runs = runsOf(col, H);
-    const clue = cols[j];
-    if (runs.length !== clue.length) return false;
-    for (let k = 0; k < runs.length; k++) if (runs[k] !== clue[k]) return false;
-  }
+function runsEqual(a: number[], b: number[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
   return true;
 }
 
-// ---------------------------------------------------------------------------
-// One Douglas-Rachford attempt.
-//   cap   : iteration cap for this attempt
-//   seed  : LCG seed for all randomness in this attempt
-//   warmFrom: binary grid to restart from (warm restart) or null (cold)
-// Returns { solved, grid, agree, iters } where grid is the best-agreement
-// binary grid seen (the row projection at that moment), agree is the best
-// agreement fraction, and iters is the number of iterations actually run.
-// ---------------------------------------------------------------------------
-function drAttempt(W, H, rows, cols, cap, seed, warmFrom) {
-  const n = W * H;
-  const x = new Float64Array(n);
-  const y = new Float64Array(n); // column projection (binary 0/1)
-  const z = new Float64Array(n); // row projection (binary 0/1)
-  const bestGrid = new Uint8Array(n);
-  const rng = makeRng(seed);
-  if (warmFrom) {
-    for (let k = 0; k < n; k++) {
-      let v = warmFrom[k] + (rng() * 2 - 1) * 0.1;
-      if (v < 0) v = 0;
-      else if (v > 1) v = 1;
-      x[k] = v;
-    }
-  } else {
-    for (let k = 0; k < n; k++) x[k] = rng();
-  }
-
-  // Scratch shared by every line projection in this attempt.
-  const maxN = Math.max(W, H);
-  let maxB = 0;
-  for (const c of rows) if (c.length > maxB) maxB = c.length;
-  for (const c of cols) if (c.length > maxB) maxB = c.length;
-  const scr = {
-    P: new Float64Array(maxN + 1),
-    dp: new Float64Array((maxB + 1) * (maxN + 1)),
-    ch: new Uint8Array((maxB + 1) * (maxN + 1)),
-    sums: new Int32Array(maxB + 1),
+// ---------------------------------------------------------------- DR attempt state
+export interface AttemptState {
+  x: Float64Array;
+  bestX: Float64Array | null;
+  bestAgree: number;
+  lastImprove: number;
+  it: number; // iterations done in the current phase
+  solved: boolean;
+  solvedGrid: Uint8Array | null;
+}
+export interface AttemptCtx {
+  puz: Puzzle;
+  y: Float64Array;
+  z: Float64Array;
+  tmp: LineTmp;
+  gather: Float64Array;
+  rowBuf: Float64Array;
+  lineOut: Uint8Array;
+  grid: Uint8Array;
+}
+export function makeCtx(puz: Puzzle): AttemptCtx {
+  const maxN = Math.max(puz.W, puz.H);
+  let maxM = 0;
+  for (const cl of [...puz.rows, ...puz.cols]) maxM = Math.max(maxM, cl.length);
+  const N = puz.W * puz.H;
+  return {
+    puz,
+    y: new Float64Array(N),
+    z: new Float64Array(N),
+    tmp: makeLineTmp(maxN, Math.max(maxM, 1)),
+    gather: new Float64Array(Math.max(puz.W, puz.H)),
+    rowBuf: new Float64Array(Math.max(puz.W, puz.H)),
+    lineOut: new Uint8Array(maxN),
+    grid: new Uint8Array(N),
   };
-  const v = new Float64Array(maxN);
-
-  let bestAgree = -1;
-  let lastImprove = 0;
-  let solved = false;
-  let iters = 0;
-  for (let it = 0; it < cap; it++) {
-    iters = it + 1;
-    const beta = 0.5 - 0.45 * Math.sqrt(it / cap);
-    // Project onto the column clues, straight out of x into y.
-    for (let j = 0; j < W; j++) {
-      projectLine(x, j, W, H, cols[j], y, j, W, scr);
-    }
-    // Reflect, then project onto the row clues.
-    for (let i = 0; i < H; i++) {
-      const base = i * W;
-      for (let j = 0; j < W; j++) v[j] = 2 * y[base + j] - x[base + j];
-      projectLine(v, 0, 1, W, rows[i], z, base, 1, scr);
-    }
-    // Agreement between the two projections, fused with the
-    // Douglas-Rachford update of x.
-    let agree = 0;
-    for (let k = 0; k < n; k++) {
-      if (y[k] === z[k]) agree++;
-      x[k] += beta * (z[k] - y[k]);
-    }
-    if (agree > bestAgree) {
-      bestAgree = agree;
-      for (let k = 0; k < n; k++) bestGrid[k] = z[k];
-      lastImprove = it;
-      if (agree === n && verifyGrid(bestGrid, W, H, rows, cols)) {
-        solved = true;
-        break;
-      }
-    }
-    // Stall kick: re-randomise disagreeing cells (p = 0.5) plus 2% of
-    // all cells, all draws from the seeded stream.
-    if (it - lastImprove > 150) {
-      for (let k = 0; k < n; k++) {
-        if (y[k] !== z[k] && rng() < 0.5) x[k] = rng();
-      }
-      for (let k = 0; k < n; k++) {
-        if (rng() < 0.02) x[k] = rng();
-      }
-      lastImprove = it;
-    }
-  }
-  return { solved, grid: bestGrid, agree: bestAgree / n, iters };
+}
+export function makeState(xInit: Float64Array): AttemptState {
+  return { x: xInit, bestX: null, bestAgree: -1, lastImprove: 0, it: 0, solved: false, solvedGrid: null };
 }
 
-// ---------------------------------------------------------------------------
-// Driver: solve every instance in the input directory under one global
-// iteration budget, and write one solution.txt per instance.
-// ---------------------------------------------------------------------------
-const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR ?? '/input';
-const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-const GLOBAL_BUDGET = 28000;
-
-function seedFor(idx, num) {
-  return (((idx + 1) * 1000003) ^ (num * 9176) ^ 0x12345) >>> 0;
+// One DR phase: run state.it up to `cap` iterations (or until solved / the
+// shared work budget runs out). Beta decays sqrt-wise over this phase's cap.
+// Returns iterations actually spent.
+export function advance(
+  ctx: AttemptCtx,
+  st: AttemptState,
+  cap: number,
+  rng: () => number,
+  budget: { remaining: number },
+): number {
+  const { puz, y, z, tmp, gather, rowBuf, lineOut, grid } = ctx;
+  const { W, H } = puz;
+  const N = W * H;
+  const x = st.x;
+  let spent = 0;
+  while (st.it < cap && budget.remaining > 0 && !st.solved) {
+    const it = st.it;
+    const beta = NG.betaStart + (NG.betaEnd - NG.betaStart) * Math.sqrt(it / cap);
+    projectColumns(x, H, W, puz.cols, y, tmp, gather, lineOut);
+    projectRows(x, y, H, W, puz.rows, z, tmp, rowBuf, lineOut);
+    let agreeCount = 0;
+    for (let i = 0; i < N; i++) {
+      if (y[i] === z[i]) agreeCount++;
+      x[i] += beta * (z[i] - y[i]);
+    }
+    const agree = agreeCount / N;
+    if (agree > st.bestAgree) {
+      st.bestAgree = agree;
+      st.bestX = Float64Array.from(x);
+      st.lastImprove = it;
+      // A near-perfect thresholded grid may already satisfy every clue
+      // even though the two projections still disagree somewhere.
+      if (agree >= 0.98) {
+        for (let i = 0; i < N; i++) grid[i] = x[i] >= 0.5 ? 1 : 0;
+        if (lineRunsMatch(grid, H, W, puz)) {
+          st.solved = true;
+          st.solvedGrid = Uint8Array.from(grid);
+        }
+      }
+    }
+    if (!st.solved && agree === 1) {
+      // y == z everywhere: y satisfies columns, z satisfies rows, so the
+      // common grid satisfies everything. Verify independently anyway.
+      for (let i = 0; i < N; i++) grid[i] = y[i] >= 0.5 ? 1 : 0;
+      if (lineRunsMatch(grid, H, W, puz)) {
+        st.solved = true;
+        st.solvedGrid = Uint8Array.from(grid);
+        st.bestAgree = 1;
+        st.bestX = Float64Array.from(x);
+      }
+    }
+    // Stall kick: re-randomise disagreeing cells (p) plus 2% of all cells.
+    if (!st.solved && it - st.lastImprove > NG.kickStall) {
+      for (let i = 0; i < N; i++) if (y[i] !== z[i] && rng() < NG.kickP) x[i] = rng();
+      for (let i = 0; i < N; i++) if (rng() < NG.kickFrac) x[i] = rng();
+      st.lastImprove = it;
+    }
+    st.it++;
+    spent++;
+    budget.remaining--;
+  }
+  // End-of-phase check: the best grid, thresholded, may itself be a solution.
+  if (!st.solved && st.bestX) {
+    for (let i = 0; i < N; i++) grid[i] = st.bestX[i] >= 0.5 ? 1 : 0;
+    if (lineRunsMatch(grid, H, W, puz)) {
+      st.solved = true;
+      st.solvedGrid = Uint8Array.from(grid);
+    }
+  }
+  return spent;
 }
 
-function main() {
-  let budget = GLOBAL_BUDGET;
-  const ids = readdirSync(INPUT_DIR).sort();
-  const puzzles = ids.map((id, idx) => {
-    const text = readFileSync(join(INPUT_DIR, id, 'puzzle.txt'), 'utf8');
-    const { W, H, rows, cols } = parsePuzzle(text);
-    const maxSide = Math.max(W, H);
-    const tier = maxSide <= 30 ? 'small' : maxSide <= 50 ? 'mid' : 'large';
-    const cap = tier === 'small' ? 500 : 3000;
-    const seeds = tier === 'small' ? [1, 2] : [1, 2, 3];
-    return { id, idx, W, H, rows, cols, tier, cap, seeds, solved: false, bestGrid: null, bestAgree: -1 };
-  });
-
-  // Cold attempts, round-robin by seed: every puzzle gets seed 1 before
-  // any puzzle gets seed 2, so one hopeless puzzle cannot starve the
-  // rest of the set of their first (or second) lottery shot.
-  for (let round = 0; round < 3; round++) {
-    for (const p of puzzles) {
-      if (p.solved) continue;
-      if (round >= p.seeds.length) continue;
-      if (budget < p.cap) continue;
-      const r = drAttempt(p.W, p.H, p.rows, p.cols, p.cap, seedFor(p.idx, p.seeds[round]), null);
-      budget -= r.iters;
-      if (r.agree > p.bestAgree) {
-        p.bestAgree = r.agree;
-        p.bestGrid = r.grid;
-      }
-      if (r.solved) {
-        p.solved = true;
-        p.bestGrid = r.grid;
-      }
-    }
-  }
-
-  // Warm restarts for large near-misses only, in instance order.
-  for (const p of puzzles) {
-    if (p.solved || p.tier !== 'large') continue;
-    for (let round = 1; round <= 2; round++) {
-      const thresh = round === 1 ? 0.98 : 0.99;
-      if (p.bestAgree < thresh) break;
-      if (budget < 3000) break;
-      const r = drAttempt(p.W, p.H, p.rows, p.cols, 3000, seedFor(p.idx, 100 + round), p.bestGrid);
-      budget -= r.iters;
-      if (r.agree > p.bestAgree) {
-        p.bestAgree = r.agree;
-        p.bestGrid = r.grid;
-      }
-      if (r.solved) {
-        p.solved = true;
-        p.bestGrid = r.grid;
-        break;
-      }
-    }
-  }
-
-  for (const p of puzzles) {
-    // Always emit a well-formed grid (all '.' if nothing ran).
-    const grid = p.bestGrid || new Uint8Array(p.W * p.H);
-    const lines = [];
-    for (let i = 0; i < p.H; i++) {
-      let line = '';
-      for (let j = 0; j < p.W; j++) line += grid[i * p.W + j] === 1 ? '#' : '.';
-      lines.push(line);
-    }
-    mkdirSync(join(OUTPUT_DIR, p.id), { recursive: true });
-    writeFileSync(join(OUTPUT_DIR, p.id, 'solution.txt'), lines.join('\n') + '\n');
-  }
+// ---------------------------------------------------------------- per-puzzle record
+interface Rec {
+  puz: Puzzle;
+  ctx: AttemptCtx;
+  st: AttemptState | null;
+  solved: boolean;
+  solvedGrid: Uint8Array | null;
+  bestAgree: number;
+  bestX: Float64Array | null;
+  hard: boolean;
+  deferred: number[];
+  skipCold: boolean;
+}
+function freshInit(puz: Puzzle, seedNo: number): Float64Array {
+  const rng = makeRng(seedFor(puz.idx, seedNo));
+  const N = puz.W * puz.H;
+  const x = new Float64Array(N);
+  for (let i = 0; i < N; i++) x[i] = rng();
+  return x;
+}
+function debugLog(msg: string): void {
+  if (DEBUG) process.stderr.write(msg + '\n');
 }
 
-main();
+function runColdAttempt(
+  rec: Rec,
+  seedNo: number,
+  cap: number,
+  budget: { remaining: number },
+  label: string,
+): void {
+  const kickRng = makeRng(seedFor(rec.puz.idx, seedNo) ^ 0x5f3759df);
+  const st = makeState(freshInit(rec.puz, seedNo));
+  const spent = advance(rec.ctx, st, cap, kickRng, budget);
+  mergeState(rec, st);
+  debugLog(
+    `cand10 ${rec.puz.id} ${label} seed=${seedNo} cap=${cap} iters=${spent} bestAgree=${rec.bestAgree.toFixed(4)} solved=${rec.solved}`,
+  );
+}
+
+function runWarmAttempt(
+  rec: Rec,
+  round: number,
+  cap: number,
+  budget: { remaining: number },
+): void {
+  const rng = makeRng(seedFor(rec.puz.idx, 1000 + round));
+  const N = rec.puz.W * rec.puz.H;
+  const x = new Float64Array(N);
+  const base = rec.bestX as Float64Array;
+  for (let i = 0; i < N; i++) x[i] = base[i] + (rng() * 2 - 1) * NG.warmNoise;
+  const st = makeState(x);
+  st.bestAgree = rec.bestAgree;
+  st.bestX = rec.bestX ? Float64Array.from(rec.bestX) : null;
+  const spent = advance(rec.ctx, st, cap, rng, budget);
+  mergeState(rec, st);
+  debugLog(
+    `cand10 ${rec.puz.id} warm round=${round} cap=${cap} iters=${spent} bestAgree=${rec.bestAgree.toFixed(4)} solved=${rec.solved}`,
+  );
+}
+
+function mergeState(rec: Rec, st: AttemptState): void {
+  if (st.bestAgree > rec.bestAgree) {
+    rec.bestAgree = st.bestAgree;
+    rec.bestX = st.bestX;
+  }
+  if (st.solved && st.solvedGrid) {
+    rec.solved = true;
+    rec.solvedGrid = st.solvedGrid;
+  }
+  rec.st = st;
+}
+
+// ---------------------------------------------------------------- main
+function main(): void {
+  const inputDir = process.env.MAKEFUN_INPUT_DIR ?? '/input';
+  const outputDir = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+  const ids = readdirSync(inputDir, { withFileTypes: true })
+    .filter((d) => d.isDirectory())
+    .map((d) => d.name)
+    .sort();
+  const budget = { remaining: NG.budget };
+  const recs: Rec[] = [];
+  for (let i = 0; i < ids.length; i++) {
+    const text = readFileSync(join(inputDir, ids[i], 'puzzle.txt'), 'utf8');
+    const puz = parsePuzzle(ids[i], i, text);
+    recs.push({
+      puz,
+      ctx: makeCtx(puz),
+      st: null,
+      solved: false,
+      solvedGrid: null,
+      bestAgree: -1,
+      bestX: null,
+      hard: false,
+      deferred: [],
+      skipCold: false,
+    });
+  }
+  const isSmall = (r: Rec): boolean => Math.max(r.puz.W, r.puz.H) <= 30;
+  // Large = 60-70 side (the i007-i010 class). Mid puzzles (40-50 side) are
+  // NOT large: the skip-hopeless rule never touches them, same as small.
+  const isLarge = (r: Rec): boolean => Math.max(r.puz.W, r.puz.H) >= 60;
+  // Skip-hopeless: after a large puzzle's cold seed 1, if its best
+  // agreement is below NG.skipAgree, skip its remaining cold seeds
+  // (2..NG.coldSeeds) so the budget goes to other puzzles. Warm-restart
+  // eligibility is untouched: the warm rounds below judge only on
+  // bestAgree vs their gates and remaining budget. Deterministic: the
+  // decision depends only on the seed-1 result, no clock, no Math.random.
+  const maybeSkipHopeless = (rec: Rec): void => {
+    if (!NG.skipHopeless || !isLarge(rec) || rec.solved) return;
+    if (rec.bestAgree >= NG.skipAgree) return;
+    rec.skipCold = true;
+    rec.deferred = [];
+    debugLog(
+      `cand10 ${rec.puz.id} skip-hopeless seed=1 bestAgree=${rec.bestAgree.toFixed(4)} agree<${NG.skipAgree} skipped cold seeds 2..${NG.coldSeeds}`,
+    );
+  };
+  const coldSeedsFor = (r: Rec): number => (isSmall(r) ? NG.smallSeeds : NG.coldSeeds);
+  const coldCapFor = (r: Rec): number => (isSmall(r) ? NG.smallCap : NG.largeCap);
+  const maxColdSeeds = Math.max(...recs.map(coldSeedsFor), 0);
+
+  // --- cold rounds, round-robin by seed number (seed 1 for all puzzles,
+  // then seed 2, ...) so one hopeless puzzle cannot starve the rest.
+  for (let seedNo = 1; seedNo <= maxColdSeeds; seedNo++) {
+    for (const rec of recs) {
+      if (rec.solved) continue;
+      if (seedNo > coldSeedsFor(rec)) continue;
+      if (rec.hard) continue; // deferred by probe; retried after warm rounds
+      if (rec.skipCold) continue; // skipped as hopeless after seed 1
+      const cap = coldCapFor(rec);
+      if (budget.remaining < cap) continue;
+      if (NG.probe && !isSmall(rec) && seedNo === 1) {
+        // Probe phase: short run; a low best agreement marks the puzzle
+        // hard and defers its remaining cold seeds until after warm rounds.
+        const probeCap = Math.min(NG.probeCap, cap);
+        if (budget.remaining < probeCap) continue;
+        const kickRng = makeRng(seedFor(rec.puz.idx, seedNo) ^ 0x5f3759df);
+        const st = makeState(freshInit(rec.puz, seedNo));
+        const spent = advance(rec.ctx, st, probeCap, kickRng, budget);
+        mergeState(rec, st);
+        debugLog(
+          `cand10 ${rec.puz.id} probe seed=${seedNo} cap=${probeCap} iters=${spent} bestAgree=${rec.bestAgree.toFixed(4)} solved=${rec.solved}`,
+        );
+        if (rec.solved) continue;
+        if (rec.bestAgree < NG.probeAgree) {
+          rec.hard = true;
+          for (let s = 2; s <= NG.coldSeeds; s++) rec.deferred.push(s);
+          maybeSkipHopeless(rec);
+          continue;
+        }
+        // Promising probe: continue the same trajectory to the full cap.
+        const restCap = cap - probeCap;
+        if (restCap > 0 && budget.remaining >= restCap) {
+          const st2 = makeState(st.x);
+          st2.bestAgree = rec.bestAgree;
+          st2.bestX = rec.bestX ? Float64Array.from(rec.bestX) : null;
+          const spent2 = advance(rec.ctx, st2, restCap, kickRng, budget);
+          mergeState(rec, st2);
+          debugLog(
+            `cand10 ${rec.puz.id} probe-continue seed=${seedNo} cap=${restCap} iters=${spent2} bestAgree=${rec.bestAgree.toFixed(4)} solved=${rec.solved}`,
+          );
+        }
+      } else {
+        runColdAttempt(rec, seedNo, cap, budget, 'cold');
+      }
+      // After cold seed 1, a hopeless large puzzle skips its later seeds.
+      if (seedNo === 1) maybeSkipHopeless(rec);
+    }
+  }
+
+  // --- warm restarts, large puzzles only, after all cold rounds.
+  // Round 1 gate 98%, round 2 gate 99%, round 3 gate 99.5% (cap 6000).
+  const warmRounds: { round: number; gate: number; cap: number }[] = [
+    { round: 1, gate: NG.warmGate1, cap: NG.warmCap },
+    { round: 2, gate: NG.warmGate2, cap: NG.warmCap },
+  ];
+  if (NG.warm3) warmRounds.push({ round: 3, gate: NG.warm3Gate, cap: NG.warm3Cap });
+  for (const wr of warmRounds) {
+    for (const rec of recs) {
+      if (rec.solved || isSmall(rec)) continue;
+      if (rec.bestAgree < wr.gate) continue;
+      let cap = wr.cap;
+      if (NG.warmTrunc) {
+        // Truncated warm round: open whenever at least NG.warmMin budget
+        // remains, capped at what is left. Cold rounds are unaffected and
+        // still require the full cap to fit.
+        if (budget.remaining < NG.warmMin) continue;
+        cap = Math.min(wr.cap, budget.remaining);
+      } else {
+        if (budget.remaining < wr.cap) continue;
+      }
+      runWarmAttempt(rec, wr.round, cap, budget);
+    }
+  }
+
+  // --- deferred (probe-hard) cold seeds, only if budget remains.
+  // A skip-hopeless puzzle never reaches here with deferred seeds left
+  // (maybeSkipHopeless clears them), but guard anyway.
+  for (const rec of recs) {
+    if (rec.solved) continue;
+    if (rec.skipCold) continue;
+    for (const seedNo of rec.deferred) {
+      if (rec.solved) break;
+      const cap = NG.largeCap;
+      if (budget.remaining < cap) break;
+      runColdAttempt(rec, seedNo, cap, budget, 'deferred');
+    }
+  }
+
+  // --- write outputs: solved grid, else best grid thresholded at 0.5.
+  for (const rec of recs) {
+    const { puz } = rec;
+    const N = puz.W * puz.H;
+    const grid = new Uint8Array(N);
+    if (rec.solvedGrid) {
+      grid.set(rec.solvedGrid);
+    } else if (rec.bestX) {
+      for (let i = 0; i < N; i++) grid[i] = rec.bestX[i] >= 0.5 ? 1 : 0;
+    }
+    const lines: string[] = [];
+    for (let r = 0; r < puz.H; r++) {
+      let s = '';
+      for (let c = 0; c < puz.W; c++) s += grid[r * puz.W + c] ? '#' : '.';
+      lines.push(s);
+    }
+    mkdirSync(join(outputDir, puz.id), { recursive: true });
+    writeFileSync(join(outputDir, puz.id, 'solution.txt'), lines.join('\n') + '\n', 'utf8');
+  }
+  debugLog(`cand10 done budgetRemaining=${budget.remaining}`);
+}
+
+const isMain =
+  process.argv[1] !== undefined &&
+  import.meta.url === pathToFileURL(process.argv[1]).href;
+if (isMain) main();
